@@ -1,0 +1,25 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "ForcePush",
+			"type": "shell",
+			"command": "git push --force",
+		},
+		{
+			"label": "AddEntries(ML)",
+			"type": "process",
+			"command": "python",
+			"args": ["${env:APPDATA}/Code/User/prompts/tools/CheckMagicLiterals.py", "--promote", "--console-summary"],
+			"presentation": { "reveal": "always", "panel": "dedicated", "clear": true },
+			"problemMatcher": []
+		},
+		{
+			"label": "OpenDatabase(ML)",
+			"type": "shell",
+			"command": "code",
+			"args": ["--reuse-window", "${env:APPDATA}/Code/User/prompts/database/magic-literal-changed-entries.json"],
+			"problemMatcher": []
+		}
+	]
+}
