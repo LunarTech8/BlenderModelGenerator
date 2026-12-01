@@ -1,31 +1,32 @@
 # Architecture
 
-This is the proposed first implementation, not a description of existing code. Keep the tool as a standalone Python project that can write assets into a separate Unity project.
+BlenderModelGenerator is a standalone Python tool that exports FBX files into a target folder or a separate Unity project.
 
 ## Module Responsibilities
 
-| Planned location | Responsibility |
+| Location | Responsibility |
 | --- | --- |
-| `BlenderModelGenerator.pyw` | Tkinter settings UI. Choose a recipe and enter model parameters, variant count, seed, Blender location, and Unity destination. Submit the job and show progress and errors. |
-| `GenerateModels.py` | Headless CLI for Copilot and other callers. Read a JSON job file, submit it to the same pipeline as the UI, and report outputs and failures. |
+| `BlenderModelGenerator.pyw`, `Desktop/` | Desktop entry point, Tkinter UI, and per-user JSON settings. |
+| `Cli/GenerateModels.py` | Headless CLI for Copilot and other callers. Submit JSON jobs to the same pipeline as the UI. |
 | `ModelRecipes/` | One Python module per model type. Each recipe owns its parameter definitions and procedural geometry; see the [recipe contract](../ModelRecipes/README.md). |
-| `GenerationPipeline.py` | Common host-side validation, variant planning, Blender invocation, and Unity asset delivery. No Tkinter or `bpy` dependency. |
-| `BlenderWorker.py` | Blender-side part of the common pipeline. Run with Blender in background mode, load the selected recipe, build each variant in a clean scene, and export FBX with shared settings. |
+| `Core/` | Recipe registration, job validation, variant planning, Blender invocation, and FBX delivery. No Tkinter or `bpy` dependency. |
+| `Blender/` | Background worker, radial geometry helpers, and mesh assembly. Load `bpy` only when building or exporting meshes. |
+| `Unity/` | Installs an editor importer and marks generated models for shared flat-color materials. Standalone jobs skip this step. |
 
 ## Job and Execution Flow
 
-1. The UI or CLI submits the same job data: recipe ID, recipe parameters, variant count, base seed, Unity project root, and a relative subfolder under `Assets`. Blender's executable path is a tool setting, not a recipe parameter.
-2. The pipeline validates the job, resolves the destination beneath the selected project's `Assets` directory, and assigns deterministic variant seeds and filenames. The same job and toolchain should yield the same variant geometry and names.
-3. The pipeline starts Blender in background mode. Only Blender-side code imports `bpy`; the UI, CLI, and job validation run in ordinary Python. Pick and verify supported Blender and Unity versions during implementation.
-4. The worker resets the scene between variants, builds the requested mesh objects, and exports FBX files into a working directory outside the Unity project. Keep shared scale, axis, pivot, and export conventions out of individual recipes.
-5. After generation succeeds, the pipeline performs any needed common postprocessing and copies the FBX files into the requested `Assets` subfolder. By default, fail on filename collisions. Any explicit replacement must keep existing Unity `.meta` files intact. Do not copy partial Blender runs into the Unity project.
+1. The UI or CLI submits the same job data: recipe ID and parameters, variant count, base seed, target triangle count, overwrite permission, output folder, and an optional Unity project root. Blender's executable path is a tool setting, not a recipe parameter.
+2. The pipeline validates the job, resolves the destination (beneath `Assets` for Unity jobs), and assigns deterministic variant seeds and filenames. Variant seeds start with the supplied seed and increment by one; filenames end in `_001.fbx`, `_002.fbx`, and so on. The same job and toolchain yield the same variant geometry and names.
+3. The pipeline starts Blender 5.3 in background mode. Only Blender-side code loads `bpy`; the UI, CLI, and job validation run in ordinary Python.
+4. The worker resets the scene between variants, builds the requested mesh objects, and exports triangulated FBX files into a working directory outside the Unity project. Blender uses meters and Z-up; FBX export uses Y-up and -Z forward. Recipes place the origin at ground level.
+5. After generation succeeds, the pipeline verifies every planned FBX exists and copies the batch into the resolved destination. Collisions fail unless overwrite is enabled. Replacements are staged with backups, and Blender failures leave existing exports untouched.
 
 ## Unity and Copilot Integration
 
 Copilot can launch the CLI from a Unity workspace without a Unity plug-in or access to the desktop UI. The integration contract is a job file, a nonzero exit status on failure, and machine-readable output identifying the generated assets on success. Make paths independent of the caller's current working directory. Reject destinations that escape the resolved `Assets` directory, including via junctions or symlinks.
 
-Unity imports FBX files under `Assets` on refresh. The generator should not write Unity `.meta` files or edit Unity project settings. Add Unity-side import tooling only when a concrete asset requirement calls for it.
+Unity imports FBX files under `Assets` on refresh. An editor postprocessor remaps embedded flat-color materials on marked models. It prefers a compatible existing `.mat` (same shader, similar color, no textures, matching render queue and shader keywords), or creates a shared material. It preserves existing remaps and lets Unity manage its `.meta` files. The generator does not edit Unity project settings.
 
-## First Implementation Check
+## Verification
 
-Start with one simple recipe, such as a rock. Generate at least two variants from one job, rerun with the same seed to check reproducibility, and confirm the FBX files import into a test Unity project with the expected scale, orientation, and pivot. Check that the CLI reports a failed job without delivering partial Blender output.
+The [test suite](../Tests) covers the recipe contract, desktop settings, host pipeline and CLI. It builds and re-imports example models in Blender to check valid low-poly meshes, seed reproducibility, distinct variants, dimensions and pivots. An optional Unity batch-mode test verifies imported heights, up axis and grounded pivots in a disposable project.

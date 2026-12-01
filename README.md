@@ -1,18 +1,61 @@
 # BlenderModelGenerator
 
-Python tool project for generating procedural low-poly 3D models in Blender and exporting FBX variants for Unity. Planned model types include trees, rocks, and houses.
+Generate seeded low-poly conifer trees and rocks in Blender and export FBX variants to a folder or directly into a Unity project.
 
-## Status
+## Requirements
 
-Repository setup and design only. There is no runnable UI, command-line interface, model generator, or Unity integration yet. No runtime dependencies need to be installed to review this setup.
+Use Python 3.11 or newer (with Tkinter for the desktop launcher) and Blender 5.3. The default executable is `E:\Program Files\Blender Foundation\Blender 5.3\blender.exe`. No Python packages are required. FBX import was verified with Unity 6000.6.6f1.
 
-## Planned Use
+## Desktop
 
-- **Desktop:** Choose a model type, adjust its settings, enter a seed and variant count, select a Unity project and an output subfolder under `Assets`, then start generation.
-- **From a Unity workspace:** Have Copilot invoke the tool's headless Python entry point with a job file and the Unity project path. The CLI will use the same job settings and generation pipeline as the desktop UI.
-- **New model types:** Have Copilot add a Python recipe under [ModelRecipes](ModelRecipes/README.md). The common pipeline will handle variants, Blender execution, FBX export, and Unity handoff for every recipe.
+Run `python BlenderModelGenerator.pyw`. Choose **Rock** or **Tree**, adjust dimensions in meters, and set the seed and variant count. Leave **Unity integration** checked to select a Unity project root and an output subfolder under `Assets`. Uncheck it to browse for a **Target folder** instead. Click **Generate FBX**. Use **Browse** next to the Blender setting to choose another installation.
+
+Use **Randomize** to choose a new seed, and **Target triangles** to set the approximate triangle count per exported model (32 to 256). **Allow overwriting** is off by default. Preferences, paths, and individual recipe values are saved on generation and close in `%APPDATA%\BlenderModelGenerator\Settings.json` (under the home directory when `APPDATA` is unset).
+
+The scrollable **Generation log** shows the resolved export folder, Blender diagnostics, and full paths of the finished FBX files. Errors, warnings, and successes are colored separately.
+
+## CLI And Copilot
+
+Pass the absolute path to the CLI when running from a Unity workspace:
+
+```powershell
+python 'E:\EigeneDateien\Tools\BlenderModelGenerator\Cli\GenerateModels.py' .\ModelJob.json --unity-project 'E:\MyUnityProject'
+```
+
+Example job:
+
+```json
+{
+	"recipe": "tree",
+	"parameters": { "height": 4.5, "crownWidth": 2.2 },
+	"variantCount": 3,
+	"seed": 42,
+	"polygonTarget": 64,
+	"overwrite": false,
+	"outputFolder": "GeneratedModels/Trees"
+}
+```
+
+Use `rock` with `height` and `diameter` for rocks. Omitted parameters use recipe defaults. Set `unityProject` in the job or pass `--unity-project` to export into the project's `Assets` directory, where `outputFolder` is a relative subfolder. For a standalone export, omit `unityProject` and `--unity-project`, and set `outputFolder` to the target directory. Relative standalone, Unity project, and `--blender` paths are resolved beside the job file.
+
+The CLI returns JSON containing `recipe` and `assets` on success. Unity jobs include `unityProject` and return project-relative asset paths; standalone jobs return absolute file paths. Errors go to stderr with a nonzero exit code. Existing FBXs are replaced only when `overwrite` is `true`. Unity retains the asset GUIDs and importer settings for replacements.
+
+## Materials
+
+FBXs contain simple flat-color materials: brown bark, green foliage, and gray stone. In Unity mode, the tool installs an editor importer under `Assets/BlenderModelGenerator/Editor`. On import it reuses compatible untextured `.mat` assets, or creates shared materials under `Assets/BlenderModelGenerator/Materials`. Only generated FBXs with a `.bmg.json` marker are processed. Existing Unity material remaps are preserved. Standalone exports do not install the importer.
+
+## Tests
+
+From the tool root:
+
+```powershell
+python -m unittest discover -s Tests -p 'Test*.py' -v
+```
+
+Set `BLENDER_EXECUTABLE` if Blender is not installed at the default path. Set `UNITY_EXECUTABLE` to a licensed Unity editor executable to include the optional real Unity import test. Tests use disposable projects and do not write to your Unity project.
 
 ## Project Notes
 
-- [Architecture](.github/architecture.md): proposed module boundaries, job flow, and output rules.
+- [Architecture](.github/architecture.md): module boundaries, job flow, and output rules.
+- [Model recipes](ModelRecipes/README.md): how to add a model type.
 - [Copilot instructions](.github/copilot-instructions.md): conventions for future implementation and recipe changes.
