@@ -20,6 +20,7 @@ BlenderModelGenerator is a standalone Python tool that exports FBX files into a 
 3. The pipeline starts Blender 5.3 in background mode. Only Blender-side code loads `bpy`; the UI, CLI, and job validation run in ordinary Python.
 4. The worker resets the scene between variants, builds the requested mesh objects, and exports triangulated FBX files into a working directory outside the Unity project. Blender uses meters and Z-up; FBX export uses Y-up and -Z forward. Recipes place the origin at ground level.
 5. After generation succeeds, the pipeline verifies every planned FBX exists and copies the batch into the resolved destination. Collisions fail unless overwrite is enabled. Replacements are staged with backups, and Blender failures leave existing exports untouched.
+6. If requested by the desktop, the worker renders each model to a temporary PNG before resetting the scene. The pipeline returns those images in variant order for the desktop preview pane. PNGs are not delivered as assets; the CLI does not request rendering.
 
 ## Unity and Copilot Integration
 

@@ -46,6 +46,10 @@ def createRadialPart(rings: Sequence[Sequence[vertexCoordinates]], material: str
 		vertices.append(tip)
 	return MeshPart(vertices, faces, material, color)
 
+def createSurfacePart(vertices: Sequence[vertexCoordinates], faces: Sequence[tuple[int, ...]], material: str, color: rgbaColor) -> MeshPart:
+	lookup = {index: local for local, index in enumerate(dict.fromkeys(index for face in faces for index in face))}
+	return MeshPart([vertices[index] for index in lookup], [tuple(lookup[index] for index in face) for face in faces], material, color)
+
 def createMesh(name: str, parts: Sequence[MeshPart]) -> Any:
 	blender = loadBlender()
 	mesh = blender.data.meshes.new(name)

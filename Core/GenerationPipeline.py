@@ -6,9 +6,10 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
-from Blender.BlenderWorker import PLAN_POLYGON_TARGET_FIELD, SCRIPT_ARGUMENT_SEPARATOR, VARIANT_FILENAME_FIELD, WORKER_PLAN_ENCODING, VariantPlan, WorkerPlan
+from Blender.BlenderWorker import (PLAN_POLYGON_TARGET_FIELD, PLAN_PREVIEWS_FIELD, PREVIEW_SUFFIX, SCRIPT_ARGUMENT_SEPARATOR,
+	VARIANT_FILENAME_FIELD, WORKER_PLAN_ENCODING, VariantPlan, WorkerPlan)
 from Core.RecipeCatalog import RECIPES
-from Core.RecipeContract import DEFAULT_POLYGON_TARGET, MAX_POLYGON_TARGET, MIN_POLYGON_TARGET, validateParameters
+from Core.RecipeContract import DEFAULT_POLYGON_TARGET, MAX_POLYGON_TARGET, MIN_POLYGON_TARGET, recipeValue, validateParameters
 from Unity.MaterialIntegration import installMaterialIntegration
 
 WORKER_SCRIPT = Path(__file__).resolve().parent.parent / 'Blender' / 'BlenderWorker.py'
@@ -71,6 +72,7 @@ class JobText(Enum):
 	INCOMPLETE_COPY = auto()
 	ROLLBACK = auto()
 	MISSING_EXPORT = auto()
+	PREVIEW_UNAVAILABLE = auto()
 
 def lookupJobText(key: JobText, detail: str = '', *, number: int = 0, output: str = '', rollback: str = '') -> str:
 	match key:
@@ -120,6 +122,8 @@ def lookupJobText(key: JobText, detail: str = '', *, number: int = 0, output: st
 			return f'Could not restore a previous export. Backups are in {detail}.\n{output}\n{rollback}'
 		case JobText.MISSING_EXPORT:
 			return f'Blender did not produce the expected FBX: {detail}.'
+		case JobText.PREVIEW_UNAVAILABLE:
+			return f'WARNING: Preview unavailable for {detail}.'
 
 def makeVariantFilename(recipe: str, index: int) -> str:
 	return f'{recipe}_{index + 1:03d}{FBX_EXTENSION}'
@@ -129,13 +133,19 @@ def makeVariantFilename(recipe: str, index: int) -> str:
 @dataclass(frozen=True)
 class GenerationJob:
 	recipe: str
-	parameters: dict[str, float]
+	parameters: dict[str, recipeValue]
 	variantCount: int
 	seed: int
 	unityProject: Path | None
 	outputFolder: Path
 	polygonTarget: int = DEFAULT_POLYGON_TARGET
 	overwrite: bool = False
+
+
+@dataclass(frozen=True)
+class GenerationResult:
+	assets: list[Path]
+	previews: list[bytes | None]
 
 def requireText(fields: Mapping[str, object], name: str) -> str:
 	value = fields.get(name)
@@ -261,6 +271,20 @@ def replaceAssets(sources: Sequence[Path], targets: Sequence[Path], destination:
 			shutil.rmtree(stage, ignore_errors=True)
 
 def generate(job: GenerationJob, blenderExecutable: Path = DEFAULT_BLENDER_EXECUTABLE, onLog: Callable[[str], None] | None = None) -> list[Path]:
+	return generateBatch(job, blenderExecutable, onLog).assets
+
+def readPreview(path: Path, onLog: Callable[[str], None] | None) -> bytes | None:
+	try:
+		if image := path.read_bytes():
+			return image
+	except OSError:
+		pass
+	if onLog is not None:
+		onLog(lookupJobText(JobText.PREVIEW_UNAVAILABLE, path.name))
+	return None
+
+def generateBatch(job: GenerationJob, blenderExecutable: Path = DEFAULT_BLENDER_EXECUTABLE, onLog: Callable[[str], None] | None = None, *,
+		renderPreviews: bool = False) -> GenerationResult:
 	variants = planVariants(job)
 	destination = resolveDestination(job.unityProject, job.outputFolder)
 	if onLog is not None:
@@ -271,6 +295,8 @@ def generate(job: GenerationJob, blenderExecutable: Path = DEFAULT_BLENDER_EXECU
 		workingPath = Path(workingDirectory)
 		planPath = workingPath / WORKER_PLAN_FILENAME
 		plan = WorkerPlan(recipe=job.recipe, parameters=job.parameters, polygonTarget=job.polygonTarget, variants=variants)
+		if renderPreviews:
+			plan[PLAN_PREVIEWS_FIELD] = True
 		planPath.write_text(json.dumps(plan), encoding=WORKER_PLAN_ENCODING)
 		if onLog is not None:
 			onLog(lookupJobText(JobText.BLENDER_START, str(blenderExecutable.resolve())))
@@ -281,6 +307,7 @@ def generate(job: GenerationJob, blenderExecutable: Path = DEFAULT_BLENDER_EXECU
 		for source in sources:
 			if not source.is_file() or source.stat().st_size == 0:
 				raise RuntimeError(lookupJobText(JobText.MISSING_EXPORT, source.name))
+		previews = [readPreview(source.with_suffix(PREVIEW_SUFFIX), onLog) for source in sources] if renderPreviews else []
 		if resolveDestination(job.unityProject, job.outputFolder) != destination:
 			raise ValueError(lookupJobText(JobText.TARGET_CHANGED, str(job.outputFolder)))
 		checkCollisions(targets, job.overwrite)
@@ -292,4 +319,4 @@ def generate(job: GenerationJob, blenderExecutable: Path = DEFAULT_BLENDER_EXECU
 				replaceAssets(sources, targets, destination)
 			else:
 				deliverAssets(sources, targets)
-	return targets
+	return GenerationResult(targets, previews)

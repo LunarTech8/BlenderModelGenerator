@@ -4,10 +4,11 @@ from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
-from Core.GenerationPipeline import ASSETS_DIRECTORY, UNITY_VERSION_FILE, createJob, deliverAssets, generate, planVariants, replaceAssets, runBlender
+from Core.GenerationPipeline import ASSETS_DIRECTORY, UNITY_VERSION_FILE, createJob, deliverAssets, generate, generateBatch, planVariants, replaceAssets, runBlender
 
 ROCK_FILENAMES = ('rock_001.fbx', 'rock_002.fbx')
 EXPORTED_DATA = b'FBX fixture'
+PREVIEW_DATA = b'PNG fixture'
 UNITY_VERSION = 'm_EditorVersion: 6000.0.0f1\n'
 
 
@@ -73,12 +74,32 @@ class TestGenerationPipeline(unittest.TestCase):
 			planPath, = arguments
 			plan = json.loads(planPath.read_text(encoding='utf-8'))
 			self.assertEqual(plan['polygonTarget'], 100)
+			self.assertNotIn('renderPreviews', plan)
 			for variant in plan['variants']:
 				(planPath.parent / variant['filename']).write_bytes(EXPORTED_DATA)
 		with patch('Core.GenerationPipeline.runBlender', side_effect=exportAll):
 				self.assertEqual(generate(job), [destination.resolve() / name for name in ROCK_FILENAMES])
 		self.assertEqual(asset.read_bytes(), EXPORTED_DATA)
 		self.assertEqual(meta.read_bytes(), b'keep GUID')
+
+	def testMissingPreviewDoesNotBlockAssetDelivery(self):
+		job = createJob(self.fields, self.root)
+		messages: list[str] = []
+		def exportWithOnePreview(executable: Path, script: Path, arguments: list[Path]) -> str:
+			planPath, = arguments
+			plan = json.loads(planPath.read_text(encoding='utf-8'))
+			self.assertTrue(plan['renderPreviews'])
+			for filename in ROCK_FILENAMES:
+				(planPath.parent / filename).write_bytes(EXPORTED_DATA)
+			(planPath.parent / ROCK_FILENAMES[1]).with_suffix('.png').write_bytes(PREVIEW_DATA)
+			return ''
+		with patch('Core.GenerationPipeline.runBlender', side_effect=exportWithOnePreview):
+			result = generateBatch(job, onLog=messages.append, renderPreviews=True)
+		self.assertEqual([asset.name for asset in result.assets], list(ROCK_FILENAMES))
+		self.assertEqual([asset.read_bytes() for asset in result.assets], [EXPORTED_DATA, EXPORTED_DATA])
+		self.assertEqual(result.previews, [None, PREVIEW_DATA])
+		self.assertFalse(any(asset.with_suffix('.png').exists() for asset in result.assets))
+		self.assertTrue(any(message.startswith('WARNING: Preview unavailable') for message in messages))
 
 	def testOverwriteRollbackRestoresCompletedReplacements(self):
 		destination = self.root / 'Overwrite'

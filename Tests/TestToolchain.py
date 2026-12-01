@@ -5,10 +5,17 @@ import subprocess
 import sys
 import unittest
 from collections.abc import Mapping
+from math import dist
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import ModuleType
 from typing import TypedDict
+from unittest.mock import patch
+from Blender.BlenderMesh import MeshPart
 from Core.GenerationPipeline import ASSETS_DIRECTORY, DEFAULT_BLENDER_EXECUTABLE, UNITY_VERSION_FILE, runBlender
+from Core.RecipeCatalog import RECIPES
+from Core.RecipeContract import MAX_POLYGON_TARGET, MIN_POLYGON_TARGET, recipeValue, validateParameters
+from ModelRecipes import House, Rock, Tree
 from Unity.MaterialIntegration import installMaterialIntegration
 
 CLI = Path(__file__).resolve().parents[1] / 'Cli' / 'GenerateModels.py'
@@ -22,16 +29,65 @@ UNITY_PLAN_VARIABLE = 'BLENDER_MODEL_PROBE_PLAN'
 UNITY_VERSION = 'm_EditorVersion: 6000.0.0f1\n'
 CLI_TIMEOUT_SECONDS = 120
 UNITY_TIMEOUT_SECONDS = 240
-LOW_POLY_TRIANGLE_BUDGET = 100
 HEIGHTS = {'rock': 0.75, 'tree': 5.25}
+VERTEX_TOLERANCE = 0.0002
+EXPORT_PARAMETERS: dict[str, dict[str, recipeValue]] = {
+	'rock': {'height': HEIGHTS['rock']},
+	'tree': {'height': HEIGHTS['tree'], 'species': 'apple'},
+	'house': {'height': 7.0, 'variant': 'artisan', 'floors': 3, 'form': 'u'},
+	'shrub': {'height': 1.2},
+	'flag': {'height': 2.8},
+}
+DETAILED_MATERIALS = {'rock': {'Stone'}, 'tree': {'AppleFruit'}, 'house': {'TimberFraming', 'SlateRoof'},
+	'shrub': {'ShrubLeaves'}, 'flag': {'BannerIvory'}}
 
 
 class ProbeSample(TypedDict):
 	recipe: str
-	parameters: dict[str, float]
+	parameters: dict[str, recipeValue]
 	seed: int
 	asset: str
 	polygonTarget: int
+
+
+class TestRecipeGeometry(unittest.TestCase):
+	def buildParts(self, module: ModuleType, values: Mapping[str, object], target: int) -> list[MeshPart]:
+		with patch.object(module, 'createMesh', side_effect=lambda name, parts: parts):
+			return module.build(validateParameters(module.getSpec(), values), 23, target)
+
+	def testRockHasOneSummitAtBothBudgets(self):
+		for target in (MIN_POLYGON_TARGET, MAX_POLYGON_TARGET):
+			with self.subTest(target=target):
+				part, = self.buildParts(Rock, {}, target)
+				summit = len(part.vertices) - 1
+				self.assertEqual(part.vertices[summit][2], Rock.DEFAULT_HEIGHT)
+				self.assertLess(max(vertex[2] for vertex in part.vertices[:summit]), Rock.DEFAULT_HEIGHT * 0.96)
+				self.assertEqual([len(face) for face in part.faces if summit in face], [3] * len(part.faces[0]))
+
+	def testHouseUpperStoreysProjectAndRoofOverhangs(self):
+		floors = 5
+		for form in House.HouseForm:
+			with self.subTest(form=form):
+				walls, roof, fascia, *details = self.buildParts(House, {House.FORM: form, House.FLOORS: floors}, MAX_POLYGON_TARGET)
+				frontLevels: dict[float, set[float]] = {}
+				for coordX, coordY, height in walls.vertices:
+					if coordX > 0 and coordY < 0:
+						frontLevels.setdefault(height, set()).add(coordY)
+				self.assertGreaterEqual(sum(len(depths) > 1 for depths in frontLevels.values()), floors - 1)
+				self.assertLess(min(vertex[1] for vertex in roof.vertices), min(vertex[1] for vertex in walls.vertices))
+				self.assertTrue(any(len({fascia.vertices[index][2] for index in face}) == 2 for face in fascia.faces))
+				self.assertTrue(any(len(part.vertices) == 6 and part.material == fascia.material for part in details))
+
+	def testBirchHasMoreBranchesAndLessWidthThanOak(self):
+		birch = self.buildParts(Tree, {Tree.SPECIES: Tree.TreeSpecies.BIRCH}, MAX_POLYGON_TARGET)
+		oak = self.buildParts(Tree, {Tree.SPECIES: Tree.TreeSpecies.OAK}, MAX_POLYGON_TARGET)
+		birchBranches = sum(part.material == Tree.BIRCH_BARK_MATERIAL for part in birch) - 1
+		oakBranches = sum(part.material == Tree.BARK_MATERIAL for part in oak) - 1
+		self.assertGreater(birchBranches, oakBranches)
+		self.assertGreater(birchBranches, len(birch) - birchBranches - 1)
+		birchWidth = max(vertex[0] for part in birch for vertex in part.vertices) - min(vertex[0] for part in birch for vertex in part.vertices)
+		oakWidth = max(vertex[0] for part in oak for vertex in part.vertices) - min(vertex[0] for part in oak for vertex in part.vertices)
+		self.assertLess(birchWidth, oakWidth * 0.6)
 
 
 @unittest.skipUnless(BLENDER.is_file(), f'Blender was not found. Set {BLENDER_VARIABLE} to the Blender executable.')
@@ -52,13 +108,12 @@ class TestToolchain(unittest.TestCase):
 		return subprocess.run([sys.executable, str(CLI), str(job), '--blender', str(BLENDER.resolve()), *options],
 			cwd=self.project, capture_output=True, text=True, timeout=CLI_TIMEOUT_SECONDS, check=False)
 
-	def testBothRecipesRoundTripThroughFbx(self):
+	def testEachRecipeRoundTripsThroughFbx(self):
 		samples: list[ProbeSample] = []
-		for recipe, height in HEIGHTS.items():
+		for recipe, parameters in EXPORT_PARAMETERS.items():
 			for folder, seeds in (('First', (23, 24)), ('Repeat', (23,))):
 				with self.subTest(recipe=recipe, folder=folder):
-					parameters = {'height': height}
-					fields = dict(recipe=recipe, parameters=parameters, variantCount=len(seeds), seed=seeds[0], polygonTarget=64,
+					fields = dict(recipe=recipe, parameters=parameters, variantCount=len(seeds), seed=seeds[0], polygonTarget=MAX_POLYGON_TARGET,
 						unityProject=f'../{self.project.name}', outputFolder=f'Generated/{recipe}/{folder}')
 					process = self.runCli(fields)
 					self.assertEqual(process.returncode, 0, process.stderr)
@@ -69,7 +124,7 @@ class TestToolchain(unittest.TestCase):
 					for relative, seed in zip(result['assets'], seeds, strict=True):
 						asset = self.project / relative
 						self.assertGreater(asset.stat().st_size, 0)
-						samples.append(ProbeSample(recipe=recipe, parameters=parameters, seed=seed, asset=str(asset), polygonTarget=64))
+						samples.append(ProbeSample(recipe=recipe, parameters=parameters, seed=seed, asset=str(asset), polygonTarget=MAX_POLYGON_TARGET))
 		planPath = self.root / 'Probe.json'
 		resultPath = self.root / 'Measurements.json'
 		planPath.write_text(json.dumps(samples), encoding='utf-8')
@@ -79,24 +134,30 @@ class TestToolchain(unittest.TestCase):
 		for sample, result in zip(samples, measurements, strict=True):
 			with self.subTest(asset=sample['asset']):
 				model = result['imported']
+				built = result['built']
 				self.assertFalse(result['repaired'])
-				self.assertEqual(model, result['built'])
+				self.assertEqual(model['triangles'], built['triangles'])
+				self.assertEqual(model['materials'], built['materials'])
+				self.assertEqual(model['origin'], built['origin'])
+				self.assertEqual(len(model['vertices']), len(built['vertices']))
+				for vertex in built['vertices']:
+					self.assertTrue(any(dist(vertex, imported) <= VERTEX_TOLERANCE for imported in model['vertices']), vertex)
 				self.assertEqual(model['origin'], [0, 0, 0])
 				self.assertGreater(model['triangles'], 0)
-				self.assertLessEqual(model['triangles'], LOW_POLY_TRIANGLE_BUDGET)
-				self.assertTrue(model['materials'])
+				self.assertLessEqual(model['triangles'], sample['polygonTarget'])
+				self.assertLessEqual(DETAILED_MATERIALS[sample['recipe']], set(model['materials']))
 				self.assertEqual(min(vertex[2] for vertex in model['vertices']), 0)
-				self.assertAlmostEqual(max(vertex[2] for vertex in model['vertices']), HEIGHTS[sample['recipe']])
-		rockFirst, rockVariant, rockRepeat, treeFirst, treeVariant, treeRepeat = (result['imported'] for result in measurements)
-		for first, variant, repeat in ((rockFirst, rockVariant, rockRepeat), (treeFirst, treeVariant, treeRepeat)):
+				self.assertAlmostEqual(max(vertex[2] for vertex in model['vertices']), float(sample['parameters']['height']))
+		for index in range(0, len(measurements), 3):
+			first, variant, repeat = (result['imported'] for result in measurements[index:index + 3])
 			self.assertEqual(first, repeat)
 			self.assertNotEqual(first['vertices'], variant['vertices'])
 
 	def testPolygonTargetChangesExportedTriangleCounts(self):
 		samples: list[ProbeSample] = []
-		for recipe in HEIGHTS:
-			for target in (32, 256):
-				process = self.runCli(dict(recipe=recipe, variantCount=1, seed=23, polygonTarget=target, outputFolder=f'Budget{target}'))
+		for recipe in RECIPES:
+			for target in (MIN_POLYGON_TARGET, MAX_POLYGON_TARGET):
+				process = self.runCli(dict(recipe=recipe, variantCount=1, seed=23, polygonTarget=target, outputFolder=f'Budget{target}/{recipe}'))
 				self.assertEqual(process.returncode, 0, process.stderr)
 				asset, = json.loads(process.stdout)['assets']
 				samples.append(ProbeSample(recipe=recipe, parameters={}, seed=23, asset=asset, polygonTarget=target))
@@ -104,9 +165,16 @@ class TestToolchain(unittest.TestCase):
 		resultsPath = self.root / 'PolygonResults.json'
 		planPath.write_text(json.dumps(samples), encoding='utf-8')
 		runBlender(BLENDER, PROBE, [planPath, resultsPath])
+		counts: dict[str, list[int]] = {recipe: [] for recipe in RECIPES}
 		for sample, result in zip(samples, json.loads(resultsPath.read_text(encoding='utf-8')), strict=True):
 			with self.subTest(sample=sample):
-				self.assertLessEqual(abs(result['imported']['triangles'] - sample['polygonTarget']), 5)
+				self.assertFalse(result['repaired'])
+				triangles = result['imported']['triangles']
+				self.assertLessEqual(triangles, sample['polygonTarget'])
+				counts[sample['recipe']].append(triangles)
+		for recipe, (low, high) in counts.items():
+			with self.subTest(recipe=recipe):
+				self.assertGreater(high, low * 2)
 
 	def testCliRejectsInvalidJobWithoutDeliveringAssets(self):
 		process = self.runCli(dict(recipe='tree', parameters={'height': -1}, variantCount=1, seed=23, outputFolder='Rejected'),

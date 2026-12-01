@@ -11,12 +11,13 @@ from subprocess import SubprocessError
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 from traceback import format_exception
+from Blender.BlenderWorker import PREVIEW_SIZE
 from Core.GenerationPipeline import (DEFAULT_BLENDER_EXECUTABLE, DEFAULT_OUTPUT_FOLDER, DEFAULT_SEED, DEFAULT_VARIANT_COUNT,
 	OUTPUT_FOLDER_FIELD, OVERWRITE_FIELD, PARAMETERS_FIELD, POLYGON_TARGET_FIELD, RECIPE_FIELD, SEED_FIELD, UNITY_PROJECT_FIELD,
-	VARIANT_COUNT_FIELD, createJob, generate)
+	VARIANT_COUNT_FIELD, GenerationResult, createJob, generateBatch)
 from Core.RecipeCatalog import RECIPES
-from Core.RecipeContract import DEFAULT_POLYGON_TARGET, MAX_POLYGON_TARGET, MIN_POLYGON_TARGET
-from Desktop.Settings import BLENDER_SETTING, DEFAULT_SETTINGS_PATH, RECIPE_SETTINGS, TARGET_SETTING, UNITY_SETTING, loadSettings, saveSettings
+from Core.RecipeContract import DEFAULT_POLYGON_TARGET, MAX_POLYGON_TARGET, MIN_POLYGON_TARGET, ChoiceParameter, Parameter, recipeValue
+from Desktop.Settings import BLENDER_SETTING, DEFAULT_SETTINGS_PATH, PREVIEW_SETTING, RECIPE_SETTINGS, TARGET_SETTING, UNITY_SETTING, loadSettings, saveSettings
 
 TOOL_DIRECTORY = Path(__file__).resolve().parent.parent
 WINDOW_CLOSE_PROTOCOL = 'WM_DELETE_WINDOW'
@@ -36,6 +37,7 @@ BLENDER_WARNING_ABBREVIATION = 'warn'
 
 # Configurables:
 DEFAULT_UNITY_INTEGRATION = True
+DEFAULT_SHOW_PREVIEWS = True
 GRID_EXPAND_WEIGHT = 1
 FORM_PADDING = 12
 FIELD_PADDING = 4
@@ -79,6 +81,13 @@ class DesktopText(Enum):
 	SETTINGS_LOAD_ERROR = auto()
 	SETTINGS_SAVE_ERROR = auto()
 	CLOSE_WITHOUT_SAVING = auto()
+	SHOW_PREVIEWS = auto()
+	PREVIEW = auto()
+	PREVIOUS = auto()
+	NEXT = auto()
+	PREVIEW_POSITION = auto()
+	PREVIEW_UNAVAILABLE = auto()
+	PREVIEW_LOAD_ERROR = auto()
 
 
 class LogLevel(StrEnum):
@@ -87,7 +96,7 @@ class LogLevel(StrEnum):
 	WARNING = auto()
 	ERROR = auto()
 
-def lookupDesktopText(key: DesktopText, detail: str = '', count: int = 0) -> str:
+def lookupDesktopText(key: DesktopText, detail: str = '', count: int = 0, index: int = 0) -> str:
 	match key:
 		case DesktopText.TITLE:
 			return 'Blender Model Generator'
@@ -145,6 +154,20 @@ def lookupDesktopText(key: DesktopText, detail: str = '', count: int = 0) -> str
 			return f'Could not save preferences: {detail}'
 		case DesktopText.CLOSE_WITHOUT_SAVING:
 			return 'Preferences could not be saved. Close without saving?'
+		case DesktopText.SHOW_PREVIEWS:
+			return 'Render variant previews'
+		case DesktopText.PREVIEW:
+			return 'Variant preview'
+		case DesktopText.PREVIOUS:
+			return 'Previous'
+		case DesktopText.NEXT:
+			return 'Next'
+		case DesktopText.PREVIEW_POSITION:
+			return f'{detail} ({index}/{count})'
+		case DesktopText.PREVIEW_UNAVAILABLE:
+			return 'Preview unavailable'
+		case DesktopText.PREVIEW_LOAD_ERROR:
+			return f'Could not display preview: {detail}'
 
 
 # Functional code:
@@ -159,7 +182,10 @@ class GeneratorWindow:
 		except (ValueError, OSError) as error:
 			settings = {}
 			self.settingsWarning = lookupDesktopText(DesktopText.SETTINGS_LOAD_ERROR, str(error))
-		self.pending: Future[list[Path]] | None = None
+		self.pending: Future[GenerationResult] | None = None
+		self.previewBatch: GenerationResult | None = None
+		self.previewIndex = 0
+		self.previewImage: tk.PhotoImage | None = None
 		self.logMessages: SimpleQueue[str] = SimpleQueue()
 		self.recipeIds = {recipe.spec.label: name for name, recipe in RECIPES.items()}
 		self.activeRecipe = self.readSetting(settings, RECIPE_FIELD, next(iter(RECIPES)))
@@ -169,6 +195,7 @@ class GeneratorWindow:
 		self.status = tk.StringVar(root)
 		self.useUnity = tk.BooleanVar(root, settings.get(UNITY_SETTING, DEFAULT_UNITY_INTEGRATION) is True)
 		self.overwrite = tk.BooleanVar(root, settings.get(OVERWRITE_FIELD) is True)
+		self.showPreviews = tk.BooleanVar(root, settings.get(PREVIEW_SETTING, DEFAULT_SHOW_PREVIEWS) is True)
 		savedTarget = settings.get(POLYGON_TARGET_FIELD)
 		self.polygonTarget = tk.IntVar(root, savedTarget if type(savedTarget) is int and MIN_POLYGON_TARGET <= savedTarget <= MAX_POLYGON_TARGET else DEFAULT_POLYGON_TARGET)
 		storedParameters = settings.get(RECIPE_SETTINGS)
@@ -218,20 +245,25 @@ class GeneratorWindow:
 		self.parameterRows = tuple(next(rows) for slot in range(max(len(recipe.spec.parameters) for recipe in RECIPES.values())))
 		self.showParameters()
 		self.addSection(next(rows), DesktopText.GENERATION)
+		ttk.Checkbutton(form, text=lookupDesktopText(DesktopText.SHOW_PREVIEWS), variable=self.showPreviews).grid(row=next(rows),
+			column=GRID_INPUT_COLUMN, sticky=tk.W, pady=FIELD_PADDING)
 		self.generateButton = ttk.Button(form, text=lookupDesktopText(DesktopText.GENERATE), command=self.start)
 		self.generateButton.grid(row=next(rows), column=GRID_LABEL_COLUMN, columnspan=GRID_COLUMN_COUNT,
 			sticky=tk.EW, pady=FIELD_PADDING, ipady=GENERATE_PADDING)
 		self.progress = ttk.Progressbar(form, mode=INDETERMINATE_PROGRESS_MODE)
 		self.progress.grid(row=next(rows), column=GRID_LABEL_COLUMN, columnspan=GRID_COLUMN_COUNT, sticky=tk.EW, pady=FIELD_PADDING)
 		ttk.Label(form, textvariable=self.status).grid(row=next(rows), column=GRID_LABEL_COLUMN, columnspan=GRID_COLUMN_COUNT, sticky=tk.W)
-		logPanel = ttk.LabelFrame(form, text=lookupDesktopText(DesktopText.LOG), padding=FIELD_PADDING)
-		logRow = next(rows)
-		logPanel.grid(row=logRow, column=GRID_LABEL_COLUMN, columnspan=GRID_COLUMN_COUNT, sticky=tk.NSEW, pady=FIELD_PADDING)
-		form.rowconfigure(logRow, weight=GRID_EXPAND_WEIGHT)
-		self.logView = ScrolledText(logPanel, height=LOG_HEIGHT, width=ENTRY_WIDTH, wrap=tk.WORD, state=tk.DISABLED)
+		self.outputTabs = ttk.Notebook(form)
+		outputRow = next(rows)
+		self.outputTabs.grid(row=outputRow, column=GRID_LABEL_COLUMN, columnspan=GRID_COLUMN_COUNT, sticky=tk.NSEW, pady=FIELD_PADDING)
+		form.rowconfigure(outputRow, weight=GRID_EXPAND_WEIGHT)
+		self.logPanel = ttk.Frame(self.outputTabs, padding=FIELD_PADDING)
+		self.outputTabs.add(self.logPanel, text=lookupDesktopText(DesktopText.LOG))
+		self.logView = ScrolledText(self.logPanel, height=LOG_HEIGHT, width=ENTRY_WIDTH, wrap=tk.WORD, state=tk.DISABLED)
 		self.logView.pack(fill=tk.BOTH, expand=True)
 		for level, color in ((LogLevel.ERROR, LOG_ERROR_COLOR), (LogLevel.WARNING, LOG_WARNING_COLOR), (LogLevel.SUCCESS, LOG_SUCCESS_COLOR)):
 			self.logView.tag_configure(level, foreground=color)
+		self.addPreviewPanel()
 		if self.settingsWarning:
 			self.appendLog(self.settingsWarning, LogLevel.WARNING)
 
@@ -253,6 +285,52 @@ class GeneratorWindow:
 			ttk.Button(frame, text=lookupDesktopText(actionText), command=action).grid(row=row, column=GRID_BROWSE_COLUMN, sticky=tk.EW, padx=(FIELD_PADDING, 0))
 		return value
 
+	def addPreviewPanel(self) -> None:
+		self.previewPanel = ttk.Frame(self.outputTabs, padding=FIELD_PADDING)
+		self.outputTabs.add(self.previewPanel, text=lookupDesktopText(DesktopText.PREVIEW), state=tk.DISABLED)
+		navigation = ttk.Frame(self.previewPanel)
+		navigation.pack(side=tk.BOTTOM, fill=tk.X)
+		self.previewPrevious = ttk.Button(navigation, text=lookupDesktopText(DesktopText.PREVIOUS), command=lambda: self.showPreview(self.previewIndex - 1))
+		self.previewPrevious.pack(side=tk.LEFT)
+		self.previewNext = ttk.Button(navigation, text=lookupDesktopText(DesktopText.NEXT), command=lambda: self.showPreview(self.previewIndex + 1))
+		self.previewNext.pack(side=tk.RIGHT)
+		self.previewPosition = tk.StringVar(self.root)
+		ttk.Label(self.previewPanel, textvariable=self.previewPosition, anchor=tk.CENTER).pack(side=tk.BOTTOM, fill=tk.X, pady=FIELD_PADDING)
+		imageFrame = ttk.Frame(self.previewPanel, width=PREVIEW_SIZE, height=PREVIEW_SIZE)
+		imageFrame.pack(fill=tk.BOTH, expand=True)
+		imageFrame.pack_propagate(False)
+		self.previewView = ttk.Label(imageFrame, anchor=tk.CENTER)
+		self.previewView.pack(fill=tk.BOTH, expand=True)
+
+	def setPreviewBatch(self, result: GenerationResult) -> None:
+		self.previewBatch = result if any(result.previews) else None
+		if self.previewBatch is None:
+			self.previewView.configure(image=DEFAULT_ENTRY_VALUE, text=DEFAULT_ENTRY_VALUE)
+			self.previewImage = None
+			self.outputTabs.select(self.logPanel)
+			self.outputTabs.tab(self.previewPanel, state=tk.DISABLED)
+		else:
+			self.showPreview(0)
+			self.outputTabs.tab(self.previewPanel, state=tk.NORMAL)
+			self.outputTabs.select(self.previewPanel)
+
+	def showPreview(self, index: int) -> None:
+		batch = self.previewBatch
+		if batch is None or not 0 <= index < len(batch.previews):
+			return
+		self.previewIndex = index
+		self.previewImage = None
+		if picture := batch.previews[index]:
+			try:
+				self.previewImage = tk.PhotoImage(master=self.root, data=picture)
+			except tk.TclError as error:
+				self.appendLog(lookupDesktopText(DesktopText.PREVIEW_LOAD_ERROR, str(error)), LogLevel.WARNING)
+		self.previewView.configure(image=self.previewImage or DEFAULT_ENTRY_VALUE,
+			text=DEFAULT_ENTRY_VALUE if self.previewImage is not None else lookupDesktopText(DesktopText.PREVIEW_UNAVAILABLE))
+		self.previewPosition.set(lookupDesktopText(DesktopText.PREVIEW_POSITION, batch.assets[index].name, len(batch.previews), index + 1))
+		self.previewPrevious.state([BUTTON_ENABLED_STATE if index > 0 else tk.DISABLED])
+		self.previewNext.state([BUTTON_ENABLED_STATE if index + 1 < len(batch.previews) else tk.DISABLED])
+
 	def showParameters(self, event: tk.Event | None = None) -> None:
 		self.rememberParameters()
 		for row in self.parameterRows:
@@ -260,20 +338,43 @@ class GeneratorWindow:
 				widget.destroy()
 		self.activeRecipe = self.recipeIds[self.recipe.get()]
 		recipe = RECIPES[self.activeRecipe]
-		self.parameterFields = {name: self.addEntry(self.form, row, parameter.label, self.readSetting(self.savedParameters.get(self.activeRecipe, {}),
-			name, format(parameter.default, PARAMETER_DISPLAY_FORMAT)))
+		self.parameterFields = {name: self.addParameterField(row, name, parameter)
 			for row, (name, parameter) in zip(self.parameterRows, recipe.spec.parameters.items())}
+
+	def addParameterField(self, row: int, name: str, parameter: Parameter | ChoiceParameter) -> tk.StringVar:
+		settings = self.savedParameters.get(self.activeRecipe, {})
+		if isinstance(parameter, Parameter) and not parameter.whole:
+			return self.addEntry(self.form, row, parameter.label, self.readSetting(settings, name, format(parameter.default, PARAMETER_DISPLAY_FORMAT)))
+		ttk.Label(self.form, text=parameter.label).grid(row=row, column=GRID_LABEL_COLUMN, sticky=tk.W, padx=(0, FIELD_PADDING), pady=FIELD_PADDING)
+		if isinstance(parameter, ChoiceParameter):
+			stored = self.readSetting(settings, name, parameter.default)
+			value = tk.StringVar(self.root, parameter.options.get(stored, parameter.options[parameter.default]))
+			widget = ttk.Combobox(self.form, state=COMBOBOX_READONLY_STATE, textvariable=value, width=ENTRY_WIDTH,
+				values=tuple(parameter.options.values()))
+		else:
+			value = tk.StringVar(self.root, self.readSetting(settings, name, format(parameter.default, PARAMETER_DISPLAY_FORMAT)))
+			widget = ttk.Spinbox(self.form, textvariable=value, width=ENTRY_WIDTH, from_=parameter.minimum, to=parameter.maximum)
+		widget.grid(row=row, column=GRID_INPUT_COLUMN, sticky=tk.EW)
+		return value
+
+	@staticmethod
+	def readParameterChoice(parameter: Parameter | ChoiceParameter, value: str) -> str:
+		if isinstance(parameter, ChoiceParameter):
+			return next((key for key, label in parameter.options.items() if label == value), value)
+		return value
 
 	def rememberParameters(self) -> None:
 		if self.parameterFields:
-			self.savedParameters[self.activeRecipe] = {name: value.get() for name, value in self.parameterFields.items()}
+			parameters = RECIPES[self.activeRecipe].spec.parameters
+			self.savedParameters[self.activeRecipe] = {name: self.readParameterChoice(parameters[name], value.get())
+				for name, value in self.parameterFields.items()}
 
 	def trySaveSettings(self) -> bool:
 		self.rememberParameters()
 		try:
 			saveSettings(self.settingsPath, {RECIPE_FIELD: self.activeRecipe, RECIPE_SETTINGS: self.savedParameters,
 				VARIANT_COUNT_FIELD: self.variantCount.get(), SEED_FIELD: self.seed.get(), POLYGON_TARGET_FIELD: self.polygonTarget.get(),
-				OVERWRITE_FIELD: self.overwrite.get(), UNITY_SETTING: self.useUnity.get(), UNITY_PROJECT_FIELD: self.project.get(),
+				OVERWRITE_FIELD: self.overwrite.get(), PREVIEW_SETTING: self.showPreviews.get(), UNITY_SETTING: self.useUnity.get(), UNITY_PROJECT_FIELD: self.project.get(),
 				OUTPUT_FOLDER_FIELD: self.outputFolder.get(), TARGET_SETTING: self.targetFolder.get(), BLENDER_SETTING: self.blender.get()})
 		except OSError as error:
 			self.appendLog(lookupDesktopText(DesktopText.SETTINGS_SAVE_ERROR, str(error)), LogLevel.WARNING)
@@ -301,16 +402,21 @@ class GeneratorWindow:
 		if path:
 			self.blender.set(path)
 
-	def readParameters(self, recipeId: str) -> dict[str, float]:
-		parameters: dict[str, float] = {}
+	def readParameters(self, recipeId: str) -> dict[str, recipeValue]:
+		parameters: dict[str, recipeValue] = {}
 		for name, entry in self.parameterFields.items():
+			parameter = RECIPES[recipeId].spec.parameters[name]
+			if isinstance(parameter, ChoiceParameter):
+				parameters[name] = self.readParameterChoice(parameter, entry.get())
+				continue
 			try:
 				parameters[name] = float(entry.get())
 			except ValueError as error:
-				raise ValueError(lookupDesktopText(DesktopText.NUMBER_FIELD, RECIPES[recipeId].spec.parameters[name].label)) from error
+				raise ValueError(lookupDesktopText(DesktopText.NUMBER_FIELD, parameter.label)) from error
 		return parameters
 
 	def start(self) -> None:
+		self.outputTabs.select(self.logPanel)
 		self.trySaveSettings()
 		self.appendLog(lookupDesktopText(DesktopText.RUNNING))
 		try:
@@ -325,7 +431,7 @@ class GeneratorWindow:
 			if self.useUnity.get():
 				fields[UNITY_PROJECT_FIELD] = self.project.get()
 			job = createJob(fields, TOOL_DIRECTORY)
-			self.pending = self.executor.submit(generate, job, TOOL_DIRECTORY / self.blender.get(), self.logMessages.put)
+			self.pending = self.executor.submit(generateBatch, job, TOOL_DIRECTORY / self.blender.get(), self.logMessages.put, renderPreviews=self.showPreviews.get())
 		except Exception as error:
 			self.showError(error)
 			return
@@ -353,12 +459,13 @@ class GeneratorWindow:
 		self.pending = None
 		self.generateButton.state([BUTTON_ENABLED_STATE])
 		try:
-			assets = pending.result()
+			result = pending.result()
 		except Exception as error:
 			self.showError(error)
 		else:
-			self.status.set(lookupDesktopText(DesktopText.COMPLETE, count=len(assets)))
-			for path in assets:
+			self.setPreviewBatch(result)
+			self.status.set(lookupDesktopText(DesktopText.COMPLETE, count=len(result.assets)))
+			for path in result.assets:
 				self.appendLog(lookupDesktopText(DesktopText.CREATED_FILE, str(path)), LogLevel.SUCCESS)
 			self.appendLog(self.status.get(), LogLevel.SUCCESS)
 
@@ -370,6 +477,7 @@ class GeneratorWindow:
 		self.logView.see(tk.END)
 
 	def showError(self, error: Exception) -> None:
+		self.outputTabs.select(self.logPanel)
 		self.status.set(lookupDesktopText(DesktopText.FAILED))
 		self.appendLog(lookupDesktopText(DesktopText.ERROR_DETAIL, str(error)), LogLevel.ERROR)
 		if not isinstance(error, (ValueError, OSError, RuntimeError, SubprocessError)):
